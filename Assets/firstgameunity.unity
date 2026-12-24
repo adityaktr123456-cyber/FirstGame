@@ -7852,6 +7852,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::FirstGame.Player.ProceduralCharacterAnimator
   player: {fileID: 1455597324}
+  combat: {fileID: 0}
   characterRoot: {fileID: 1440847137}
   hips: {fileID: 1440847147}
   spine: {fileID: 1440847136}
@@ -7868,7 +7869,6 @@ MonoBehaviour:
   rightLowerArm: {fileID: 1440847134}
   leftHand: {fileID: 1440847143}
   rightHand: {fileID: 1440847133}
-  weaponPivot: {fileID: 1686028332}
   walkSpeedForFullStride: 2.2
   runSpeedForFullStride: 5.5
   walkStrideDeg: 22
@@ -7876,7 +7876,8 @@ MonoBehaviour:
   armSwingDeg: 18
   idleBobAmount: 0.012
   idleBobSpeed: 2.2
-  idleSwayDeg: 2.5
+  attackLeanDeg: 14
+  armOutward: 0.25
 --- !u!1 &1455597323
 GameObject:
   m_ObjectHideFlags: 0
@@ -8061,8 +8062,16 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::FirstGame.Player.SwordCombat
   weaponPivot: {fileID: 1686028332}
   swordTip: {fileID: 1946638773}
-  trail: {fileID: 1946638772}
+  animator: {fileID: 0}
   comboResetTime: 0.9
+  idleBladeAngle: 70
+  wristAngle: 15
+  arcMaterial: {fileID: 0}
+  arcLength: 170
+  arcInner: 0.45
+  arcFadeTime: 0.12
+  arcHead: {r: 1, g: 0.96, b: 0.76, a: 0.9}
+  arcTail: {r: 1, g: 0.55, b: 0.15, a: 0}
   hitboxCenter: {x: 0, y: 1, z: 1}
   hitboxHalfExtents: {x: 0.75, y: 0.7, z: 0.9}
   hitMask:
@@ -11312,7 +11321,7 @@ Transform:
   m_GameObject: {fileID: 2138331393}
   serializedVersion: 2
   m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
-  m_LocalPosition: {x: -6.81, y: -7.09, z: 5.76}
+  m_LocalPosition: {x: -3.1, y: -7.09, z: -3.9}
   m_LocalScale: {x: 5.0305, y: 5.0305, z: 5.0305}
   m_ConstrainProportionsScale: 0
   m_Children: []

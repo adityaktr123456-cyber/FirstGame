@@ -3,15 +3,17 @@ using UnityEngine;
 namespace FirstGame.Player
 {
     /// <summary>
-    /// Lightweight procedural locomotion/idle animation for a humanoid character visual.
-    /// Auto-finds bones by name and layers on top of SwordCombat (which animates the weapon pivot).
-    /// Uses world-axis rotations so mirrored 3DS rigs swing legs/arms in opposite directions correctly.
+    /// Procedural idle / walk / run / jump / attack poses for a humanoid visual.
+    /// Every rest rotation is stored relative to characterRoot, so turning around is safe,
+    /// and each limb follows its parent's rotation.
     /// </summary>
     [DisallowMultipleComponent]
+    [DefaultExecutionOrder(100)]
     public sealed class ProceduralCharacterAnimator : MonoBehaviour
     {
         [Header("References")]
         [SerializeField] PlayerController player;
+        [SerializeField] SwordCombat combat;
         [SerializeField] Transform characterRoot;
         [SerializeField] Transform hips;
         [SerializeField] Transform spine;
@@ -28,220 +30,166 @@ namespace FirstGame.Player
         [SerializeField] Transform rightLowerArm;
         [SerializeField] Transform leftHand;
         [SerializeField] Transform rightHand;
-        [SerializeField] Transform weaponPivot; // optional: for subtle ready sway only
 
         [Header("Tuning")]
         [SerializeField] float walkSpeedForFullStride = 2.2f;
         [SerializeField] float runSpeedForFullStride = 5.5f;
-        [SerializeField] float walkStrideDeg = 22f;
-        [SerializeField] float runStrideDeg = 34f;
-        [SerializeField] float armSwingDeg = 18f;
+        [SerializeField] float walkStrideDeg = 28f;
+        [SerializeField] float runStrideDeg = 45f;
+        [SerializeField] float armSwingDeg = 25f;
         [SerializeField] float idleBobAmount = 0.012f;
         [SerializeField] float idleBobSpeed = 2.2f;
-        [SerializeField] float idleSwayDeg = 2.5f;
+        [SerializeField] float attackLeanDeg = 14f;
+        [SerializeField] float armOutward = 0.25f; // how far arms sit from the body
 
-        // Rest local rotations/positions (for hips/spine bob and fallback).
-        Quaternion hipsRestLocal;
-        Quaternion spineRestLocal;
-        Quaternion headRestLocal;
-        Vector3 hipsLocalPosRest;
+        // A bone plus its rest rotation relative to the character root.
+        struct Bone
+        {
+            public Transform t;
+            public Quaternion rest;
+        }
 
-        // Rest WORLD rotations for limbs (critical for mirrored 3DS rigs).
-        Quaternion lUpperLegRestWorld;
-        Quaternion rUpperLegRestWorld;
-        Quaternion lLowerLegRestWorld;
-        Quaternion rLowerLegRestWorld;
-        Quaternion lFootRestWorld;
-        Quaternion rFootRestWorld;
-        Quaternion lUpperArmRestWorld;
-        Quaternion rUpperArmRestWorld;
-        Quaternion lLowerArmRestWorld;
-        Quaternion rLowerArmRestWorld;
-        Quaternion lHandRestWorld;
-        Quaternion rHandRestWorld;
-
-        float walkPhase;
-        float idlePhase;
+        Bone bSpine, bHead, lThigh, rThigh, lShin, rShin, lFoot, rFoot, lArm, rArm, lFore, rFore;
+        Quaternion lArmDown, rArmDown, lForeDown, rForeDown;
+        Quaternion lHandRest, rHandRest;
+        Vector3 hipsRestPosition;
+        float walkPhase, idlePhase;
         bool initialized;
+
+        public Transform CharacterRoot { get { return characterRoot != null ? characterRoot : transform; } }
+        public Transform RightShoulder { get { return rightUpperArm; } }
+        public Transform RightHand { get { return rightHand; } }
 
         void Awake()
         {
             AutoBind();
-            CaptureRestPose();
-        }
-
-        void OnEnable()
-        {
-            AutoBind();
-            CaptureRestPose();
+            CaptureRestPose(); // once only, so re-enabling never captures an animated pose
         }
 
         void LateUpdate()
         {
-            if (player == null) player = GetComponentInParent<PlayerController>();
             if (!initialized) CaptureRestPose();
-            if (characterRoot == null) characterRoot = transform;
 
             float dt = Time.deltaTime;
             idlePhase += dt * idleBobSpeed;
 
-            bool grounded = player == null ? true : player.IsGrounded;
-            bool moving = player == null ? false : player.IsMoving;
-            bool sprinting = player == null ? false : player.IsSprinting;
-            float speed = player == null ? 0f : player.PlanarSpeed;
+            bool grounded = player == null || player.IsGrounded;
+            bool moving = player != null && player.IsMoving;
+            bool sprinting = player != null && player.IsSprinting;
+            float speed = player != null ? player.PlanarSpeed : 0f;
 
-            // Smoothly advance walk phase based on actual movement speed.
-            float speedForFull = sprinting ? runSpeedForFullStride : walkSpeedForFullStride;
-            float speed01 = Mathf.Clamp01(speed / Mathf.Max(0.1f, speedForFull));
-            float phaseRate = Mathf.Lerp(4f, sprinting ? 11f : 7.5f, speed01);
-            if (moving && grounded) walkPhase += dt * phaseRate;
-            else walkPhase = Mathf.Lerp(walkPhase, Mathf.Round(walkPhase / Mathf.PI) * Mathf.PI, dt * 4f); // settle
+            float full = sprinting ? runSpeedForFullStride : walkSpeedForFullStride;
+            float speed01 = Mathf.Clamp01(speed / Mathf.Max(0.1f, full));
+            if (moving && grounded) walkPhase += dt * Mathf.Lerp(5f, sprinting ? 13f : 9f, speed01);
 
-            ApplyIdleBob(moving);
-            if (!grounded)
-                ApplyAirborne();
-            else if (moving)
-                ApplyLocomotion(speed01, sprinting);
-            else
-                ApplyIdlePoseOnly();
-        }
-
-        void ApplyIdleBob(bool moving)
-        {
-            // Subtle breathing bob on hips.
-            if (hips != null)
-            {
-                hips.localPosition = hipsLocalPosRest + new Vector3(0f, Mathf.Sin(idlePhase) * idleBobAmount * (moving ? 0.35f : 1f), 0f);
-            }
-        }
-
-        void ApplyIdlePoseOnly()
-        {
             float breathe = Mathf.Sin(idlePhase);
-            float sway = Mathf.Sin(idlePhase * 0.8f) * idleSwayDeg;
+            float lThighDeg = 0f, rThighDeg = 0f, lKnee = 0f, rKnee = 0f;
+            float lSwing = 5f + breathe * 2f, rSwing = 25f + breathe * 2f;
+            float lElbow = 15f, rElbow = 35f;
+            float lean = breathe * 1.2f;
+            float bob = breathe * idleBobAmount;
 
-            if (spine != null) spine.localRotation = spineRestLocal * Quaternion.Euler(breathe * 1.2f, sway * 0.4f, 0f);
-            if (head != null) head.localRotation = headRestLocal * Quaternion.Euler(-breathe * 0.8f, 0f, 0f);
-
-            SetLegPose(0f, 0f, 0f, 0f);
-            SetArmPose(0f, 0f, 0f, true);
-        }
-
-        void ApplyLocomotion(float speed01, bool sprinting)
-        {
-            float stride = Mathf.Lerp(6f, sprinting ? runStrideDeg : walkStrideDeg, speed01);
-            float arm = Mathf.Lerp(4f, sprinting ? armSwingDeg + 8f : armSwingDeg, speed01);
-
-            // EXACT alternating phase as requested: right is the opposite of left.
-            float leftAngle = Mathf.Sin(walkPhase) * stride;
-            float rightAngle = -leftAngle; // exact opposite phase (180 degrees apart)
-
-            // Knee bend follows its own leg phase (bend when leg is back).
-            float leftKnee = Mathf.Max(0f, -Mathf.Sin(walkPhase)) * stride * 0.45f + 6f * speed01;
-            float rightKnee = Mathf.Max(0f, -Mathf.Sin(walkPhase + Mathf.PI)) * stride * 0.45f + 6f * speed01;
-            float leftFoot = Mathf.Sin(walkPhase + 0.4f) * 6f * speed01;
-            float rightFoot = Mathf.Sin(walkPhase + Mathf.PI + 0.4f) * 6f * speed01;
-            SetLegPose(leftAngle, rightAngle, leftKnee, rightKnee, leftFoot, rightFoot);
-
-            // Arms opposite to matching legs: LeftArm moves with RightLeg, RightArm with LeftLeg.
-            float leftArmSwing = rightAngle * (arm / Mathf.Max(1f, stride)); // follows right leg phase
-            float rightArmSwing = leftAngle * (arm / Mathf.Max(1f, stride)); // follows left leg phase
-            SetArmPose(leftArmSwing, rightArmSwing, sprinting ? 8f : 3f, false);
-
-            // Forward lean when sprinting / moving.
-            float lean = Mathf.Lerp(2f, sprinting ? 9f : 5f, speed01);
-            float bob = Mathf.Sin(walkPhase * 2f) * 0.01f * speed01;
-            if (hips != null) hips.localPosition = hipsLocalPosRest + new Vector3(0f, bob, 0f);
-            if (spine != null) spine.localRotation = spineRestLocal * Quaternion.Euler(lean, 0f, Mathf.Sin(walkPhase) * 1.5f * speed01);
-        }
-
-        void ApplyAirborne()
-        {
-            // Jump pose: tuck legs slightly, hold arms ready.
-            if (spine != null) spine.localRotation = spineRestLocal * Quaternion.Euler(-3f, 0f, 0f);
-            SetLegPose(18f, 10f, 18f, 10f, -8f, -4f);
-            SetArmPose(-8f, -18f, 6f, false, airborne: true); // keep right arm (weapon) ready/raised
-        }
-
-        void SetLegPose(float leftUpperDeg, float rightUpperDeg, float leftLowerDeg, float rightLowerDeg, float leftFootDeg = 0f, float rightFootDeg = 0f)
-        {
-            // Rotate around the CHARACTER's right axis so mirrored 3DS bones still swing in world forward/back.
-            Vector3 swingAxis = characterRoot != null ? characterRoot.right : transform.right;
-
-            if (leftUpperLeg != null)
-                leftUpperLeg.rotation = Quaternion.AngleAxis(-leftUpperDeg, swingAxis) * lUpperLegRestWorld; // negative => forward (+Z)
-            if (rightUpperLeg != null)
-                rightUpperLeg.rotation = Quaternion.AngleAxis(-rightUpperDeg, swingAxis) * rUpperLegRestWorld;
-
-            // Knees bend back (positive around right axis bends backward/down for a hanging leg).
-            if (leftLowerLeg != null)
-                leftLowerLeg.rotation = Quaternion.AngleAxis(Mathf.Abs(leftLowerDeg), swingAxis) * lLowerLegRestWorld;
-            if (rightLowerLeg != null)
-                rightLowerLeg.rotation = Quaternion.AngleAxis(Mathf.Abs(rightLowerDeg), swingAxis) * rLowerLegRestWorld;
-
-            if (leftFoot != null)
-                leftFoot.rotation = Quaternion.AngleAxis(leftFootDeg, swingAxis) * lFootRestWorld;
-            if (rightFoot != null)
-                rightFoot.rotation = Quaternion.AngleAxis(rightFootDeg, swingAxis) * rFootRestWorld;
-        }
-
-        void SetArmPose(float leftSwingDeg, float rightSwingDeg, float lowerBendDeg, bool idle, bool airborne = false)
-        {
-            Vector3 swingAxis = characterRoot != null ? characterRoot.right : transform.right;
-            Vector3 forwardAxis = characterRoot != null ? characterRoot.forward : transform.forward;
-
-            // Drop arms down from A-pose toward sides. Left arm rotates + around forward to go down? depends; use both signs via axis.
-            float drop = idle ? 28f : 22f;
-            float rightDrop = idle ? 18f : 14f; // keep sword arm slightly raised/ready
-
-            if (leftUpperArm != null)
+            if (!grounded)
             {
-                Quaternion dropped = Quaternion.AngleAxis(drop, forwardAxis) * lUpperArmRestWorld;
-                leftUpperArm.rotation = Quaternion.AngleAxis(-leftSwingDeg, swingAxis) * dropped;
+                lThighDeg = 45f; rThighDeg = -15f; lKnee = 60f; rKnee = 35f;
+                lSwing = -35f; rSwing = 30f; lElbow = 30f;
+                lean = 6f; bob = 0f;
+            }
+            else if (moving)
+            {
+                float stride = Mathf.Lerp(8f, sprinting ? runStrideDeg : walkStrideDeg, speed01);
+                float wave = Mathf.Sin(walkPhase);
+                lThighDeg = wave * stride;
+                rThighDeg = -lThighDeg;
+                // Knee bends while that leg travels forward (off the ground).
+                lKnee = 5f + Mathf.Max(0f, Mathf.Cos(walkPhase)) * stride * 1.2f;
+                rKnee = 5f + Mathf.Max(0f, -Mathf.Cos(walkPhase)) * stride * 1.2f;
+                lSwing = -wave * armSwingDeg * (sprinting ? 1.6f : 1f);
+                rSwing = 30f + wave * armSwingDeg * 0.5f; // sword arm stays ready
+                lElbow = sprinting ? 60f : 25f;
+                lean = Mathf.Lerp(3f, sprinting ? 16f : 7f, speed01);
+                bob = Mathf.Abs(Mathf.Cos(walkPhase)) * 0.025f * speed01;
             }
 
-            if (rightUpperArm != null)
+            // Attack overrides the sword arm and leans the body into the cut.
+            float w = combat != null ? combat.AttackWeight : 0f;
+            if (w > 0f)
             {
-                // Right arm holds weapon: smaller swing, slightly raised ready stance.
-                float readyRaise = airborne ? -10f : -6f;
-                Quaternion dropped = Quaternion.AngleAxis(-rightDrop, forwardAxis) * rUpperArmRestWorld;
-                Quaternion ready = Quaternion.AngleAxis(readyRaise, swingAxis) * dropped;
-                rightUpperArm.rotation = Quaternion.AngleAxis(-rightSwingDeg * 0.55f, swingAxis) * ready;
+                rSwing = Mathf.Lerp(rSwing, combat.ArmAngle, w);
+                rElbow = Mathf.Lerp(rElbow, 10f, w);
+                lSwing = Mathf.Lerp(lSwing, -30f, w);
+                lean = Mathf.Lerp(lean, attackLeanDeg, w * combat.AttackProgress);
             }
 
-            if (leftLowerArm != null)
-                leftLowerArm.rotation = Quaternion.AngleAxis(Mathf.Abs(lowerBendDeg) * 0.3f, swingAxis) * lLowerArmRestWorld;
-            if (rightLowerArm != null)
-                rightLowerArm.rotation = Quaternion.AngleAxis(Mathf.Abs(lowerBendDeg) * 0.2f + 6f, swingAxis) * rLowerArmRestWorld; // keep sword hand a bit tucked
+            if (hips != null) hips.localPosition = hipsRestPosition + hips.parent.InverseTransformVector(CharacterRoot.up * bob);
+
+            // Parents first. Positive X = pitch forward for the torso, backward for limbs.
+            Pose(bSpine, Pitch(lean));
+            Pose(bHead, Pitch(lean * 0.3f));
+
+            Pose(lThigh, Pitch(-lThighDeg));
+            Pose(rThigh, Pitch(-rThighDeg));
+            Pose(lShin, Pitch(-lThighDeg) * Pitch(lKnee));   // knees bend back
+            Pose(rShin, Pitch(-rThighDeg) * Pitch(rKnee));
+            Pose(lFoot, Pitch(-lThighDeg * 0.3f));
+            Pose(rFoot, Pitch(-rThighDeg * 0.3f));
+
+            Pose(lArm, Pitch(-lSwing) * lArmDown);
+            Pose(rArm, Pitch(-rSwing) * rArmDown);
+            Pose(lFore, Pitch(-lSwing) * Pitch(-lElbow) * lForeDown); // elbows bend forward
+            Pose(rFore, Pitch(-rSwing) * Pitch(-rElbow) * rForeDown);
+            if (leftHand != null) leftHand.localRotation = lHandRest;
+            if (rightHand != null) rightHand.localRotation = rHandRest;
+        }
+
+        static Quaternion Pitch(float degrees) { return Quaternion.AngleAxis(degrees, Vector3.right); }
+
+        void Pose(Bone bone, Quaternion delta)
+        {
+            if (bone.t != null) bone.t.rotation = CharacterRoot.rotation * delta * bone.rest;
+        }
+
+        Bone Capture(Transform t)
+        {
+            var bone = new Bone { t = t, rest = Quaternion.identity };
+            if (t != null) bone.rest = Quaternion.Inverse(CharacterRoot.rotation) * t.rotation;
+            return bone;
+        }
+
+        // Rotation that brings a limb segment from its rest direction to hanging down.
+        // Works for both T-pose and A-pose rigs.
+        Quaternion AlignDown(Transform from, Transform to, float side)
+        {
+            if (from == null || to == null) return Quaternion.identity;
+            Vector3 dir = Quaternion.Inverse(CharacterRoot.rotation) * (to.position - from.position);
+            if (dir.sqrMagnitude < 0.000001f) return Quaternion.identity;
+            return Quaternion.FromToRotation(dir.normalized, new Vector3(side * armOutward, -1f, 0f).normalized);
         }
 
         void CaptureRestPose()
         {
-            if (characterRoot == null) characterRoot = transform;
+            bSpine = Capture(spine); bHead = Capture(head);
+            lThigh = Capture(leftUpperLeg); rThigh = Capture(rightUpperLeg);
+            lShin = Capture(leftLowerLeg); rShin = Capture(rightLowerLeg);
+            lFoot = Capture(leftFoot); rFoot = Capture(rightFoot);
+            lArm = Capture(leftUpperArm); rArm = Capture(rightUpperArm);
+            lFore = Capture(leftLowerArm); rFore = Capture(rightLowerArm);
 
-            if (hips != null) { hipsRestLocal = hips.localRotation; hipsLocalPosRest = hips.localPosition; }
-            if (spine != null) spineRestLocal = spine.localRotation;
-            if (head != null) headRestLocal = head.localRotation;
+            lArmDown = AlignDown(leftUpperArm, leftLowerArm, -1f);
+            rArmDown = AlignDown(rightUpperArm, rightLowerArm, 1f);
+            lForeDown = AlignDown(leftLowerArm, leftHand, -1f);
+            rForeDown = AlignDown(rightLowerArm, rightHand, 1f);
 
-            if (leftUpperLeg != null) lUpperLegRestWorld = leftUpperLeg.rotation;
-            if (rightUpperLeg != null) rUpperLegRestWorld = rightUpperLeg.rotation;
-            if (leftLowerLeg != null) lLowerLegRestWorld = leftLowerLeg.rotation;
-            if (rightLowerLeg != null) rLowerLegRestWorld = rightLowerLeg.rotation;
-            if (leftFoot != null) lFootRestWorld = leftFoot.rotation;
-            if (rightFoot != null) rFootRestWorld = rightFoot.rotation;
-            if (leftUpperArm != null) lUpperArmRestWorld = leftUpperArm.rotation;
-            if (rightUpperArm != null) rUpperArmRestWorld = rightUpperArm.rotation;
-            if (leftLowerArm != null) lLowerArmRestWorld = leftLowerArm.rotation;
-            if (rightLowerArm != null) rLowerArmRestWorld = rightLowerArm.rotation;
-            if (leftHand != null) lHandRestWorld = leftHand.rotation;
-            if (rightHand != null) rHandRestWorld = rightHand.rotation;
-
+            if (leftHand != null) lHandRest = leftHand.localRotation;
+            if (rightHand != null) rHandRest = rightHand.localRotation;
+            if (hips != null) hipsRestPosition = hips.localPosition;
             initialized = true;
         }
 
         public void AutoBind()
         {
             if (player == null) player = GetComponentInParent<PlayerController>();
+            if (combat == null) combat = GetComponentInParent<SwordCombat>();
             if (characterRoot == null) characterRoot = transform;
 
             Transform[] all = GetComponentsInChildren<Transform>(true);
@@ -263,51 +211,11 @@ namespace FirstGame.Player
             if (leftHand == null) leftHand = FindHand(all, true);
             if (rightHand == null) rightHand = FindHand(all, false);
 
-            if (weaponPivot == null)
-            {
-                Transform t = transform.Find("WeaponPivot");
-                if (t == null)
-                {
-                    foreach (Transform x in all) { if (x.name == "WeaponPivot") { t = x; break; } }
-                }
-                weaponPivot = t;
-            }
-
-            Debug.Log("[ProceduralCharacterAnimator] Bones bound on " + name +
-                      " | hips=" + N(hips) + " spine=" + N(spine) + " head=" + N(head) +
-                      " | LUpperLeg(thigh)=" + N(leftUpperLeg) + " RUpperLeg(thigh)=" + N(rightUpperLeg) +
-                      " | LLowerLeg(knee/shin)=" + N(leftLowerLeg) + " RLowerLeg(knee/shin)=" + N(rightLowerLeg) +
-                      " | LFoot=" + N(leftFoot) + " RFoot=" + N(rightFoot) +
-                      " | LUpperArm=" + N(leftUpperArm) + " RUpperArm=" + N(rightUpperArm) +
-                      " | LLowerArm=" + N(leftLowerArm) + " RLowerArm=" + N(rightLowerArm) +
-                      " | LHand=" + N(leftHand) + " RHand=" + N(rightHand) +
-                      " | weaponPivot=" + N(weaponPivot));
-
-            // Extra diagnostic for hand/wrist discovery (helps sword parenting).
-            System.Text.StringBuilder handDump = new System.Text.StringBuilder();
-            for (int i = 0; i < all.Length; i++)
-            {
-                string n = Norm(all[i].name);
-                if (n.Contains("hand") || n.Contains("wrist") || n.Contains("arm") || n.Contains("r_") || n.StartsWith("r"))
-                {
-                    // keep it focused: only likely right-arm chain names
-                    if (n.Contains("right") || n.StartsWith("r") || n.Contains("hand") || n.Contains("wrist") || n.Contains("arm"))
-                        handDump.Append(all[i].name).Append(" [").Append(GetPath(all[i])).Append("] | ");
-                }
-            }
-            if (handDump.Length > 0)
-                Debug.Log("[ProceduralCharacterAnimator] Right/arm/hand bone candidates: " + handDump.ToString());
+            Debug.Log("[ProceduralCharacterAnimator] Right arm: upper=" + N(rightUpperArm) +
+                      " lower=" + N(rightLowerArm) + " hand=" + N(rightHand));
         }
 
         static string N(Transform t) { return t != null ? t.name : "null"; }
-
-        static string GetPath(Transform t)
-        {
-            if (t == null) return "null";
-            string p = t.name;
-            while (t.parent != null) { t = t.parent; p = t.name + "/" + p; }
-            return p;
-        }
 
         static string Norm(string s)
         {
@@ -317,8 +225,9 @@ namespace FirstGame.Player
 
         static bool IsLeft(string n)
         {
-            return n.Contains("left") || (n.StartsWith("l") && !n.StartsWith("lo")); // avoid "lower" false positives
+            return n.Contains("left") || (n.StartsWith("l") && !n.StartsWith("lo"));
         }
+
         static bool IsRight(string n)
         {
             return n.Contains("right") || n.StartsWith("r");
@@ -327,29 +236,27 @@ namespace FirstGame.Player
         static Transform FindBest(Transform[] all, string[] containsAny, string[] reject)
         {
             Transform best = null;
-            int bestScore = int.MinValue;
-            for (int i = 0; i < all.Length; i++)
+            int bestScore = 0;
+            foreach (Transform t in all)
             {
-                string n = Norm(all[i].name);
+                string n = Norm(t.name);
                 bool rejected = false;
-                for (int r = 0; r < reject.Length; r++) if (n.Contains(reject[r])) { rejected = true; break; }
+                foreach (string r in reject) if (n.Contains(r)) { rejected = true; break; }
                 if (rejected) continue;
                 int score = 0;
                 for (int k = 0; k < containsAny.Length; k++) if (n.Contains(containsAny[k])) score += 100 - k * 5;
-                if (score > bestScore) { bestScore = score; best = all[i]; }
+                if (score > bestScore) { bestScore = score; best = t; }
             }
-            return bestScore > 0 ? best : null;
+            return best;
         }
 
         static Transform FindLeg(Transform[] all, bool left, bool upper)
         {
             Transform best = null; int bestScore = int.MinValue;
-            for (int i = 0; i < all.Length; i++)
+            foreach (Transform t in all)
             {
-                string n = Norm(all[i].name);
-                bool sideOk = left ? IsLeft(n) : IsRight(n);
-                if (!sideOk) continue;
-                // exclude arms/hands
+                string n = Norm(t.name);
+                if (!(left ? IsLeft(n) : IsRight(n))) continue;
                 if (n.Contains("arm") || n.Contains("hand") || n.Contains("shoulder") || n.Contains("weapon")) continue;
                 int score = 0;
                 if (upper)
@@ -364,7 +271,7 @@ namespace FirstGame.Player
                     if (n.Contains("leg") && !n.Contains("upper") && !n.Contains("thigh") && !n.Contains("foot")) score += 40;
                     if (n.Contains("thigh") || n.Contains("upper") || n.Contains("foot") || n.Contains("toe")) score -= 100;
                 }
-                if (score > bestScore) { bestScore = score; best = all[i]; }
+                if (score > bestScore) { bestScore = score; best = t; }
             }
             return bestScore >= 40 ? best : null;
         }
@@ -372,16 +279,15 @@ namespace FirstGame.Player
         static Transform FindFoot(Transform[] all, bool left)
         {
             Transform best = null; int bestScore = int.MinValue;
-            for (int i = 0; i < all.Length; i++)
+            foreach (Transform t in all)
             {
-                string n = Norm(all[i].name);
-                bool sideOk = left ? IsLeft(n) : IsRight(n);
-                if (!sideOk) continue;
+                string n = Norm(t.name);
+                if (!(left ? IsLeft(n) : IsRight(n))) continue;
                 int score = 0;
                 if (n.Contains("foot")) score += 100;
                 if (n.Contains("ankle")) score += 80;
                 if (n.Contains("toe")) score -= 30;
-                if (score > bestScore) { bestScore = score; best = all[i]; }
+                if (score > bestScore) { bestScore = score; best = t; }
             }
             return bestScore >= 50 ? best : null;
         }
@@ -389,11 +295,10 @@ namespace FirstGame.Player
         static Transform FindArm(Transform[] all, bool left, bool upper)
         {
             Transform best = null; int bestScore = int.MinValue;
-            for (int i = 0; i < all.Length; i++)
+            foreach (Transform t in all)
             {
-                string n = Norm(all[i].name);
-                bool sideOk = left ? IsLeft(n) : IsRight(n);
-                if (!sideOk) continue;
+                string n = Norm(t.name);
+                if (!(left ? IsLeft(n) : IsRight(n))) continue;
                 if (n.Contains("leg") || n.Contains("foot") || n.Contains("thigh") || n.Contains("shin") || n.Contains("calf")) continue;
                 int score = 0;
                 if (upper)
@@ -410,7 +315,7 @@ namespace FirstGame.Player
                     if (n.Contains("hand") || n.Contains("wrist") || n.Contains("finger")) score -= 30;
                     if (n.Contains("upper") || n.Contains("shoulder")) score -= 100;
                 }
-                if (score > bestScore) { bestScore = score; best = all[i]; }
+                if (score > bestScore) { bestScore = score; best = t; }
             }
             return bestScore >= 40 ? best : null;
         }
@@ -418,20 +323,18 @@ namespace FirstGame.Player
         static Transform FindHand(Transform[] all, bool left)
         {
             Transform best = null; int bestScore = int.MinValue;
-            for (int i = 0; i < all.Length; i++)
+            foreach (Transform t in all)
             {
-                string n = Norm(all[i].name);
-                bool sideOk = left ? IsLeft(n) : IsRight(n);
-                if (!sideOk) continue;
+                string n = Norm(t.name);
+                if (!(left ? IsLeft(n) : IsRight(n))) continue;
                 if (n.Contains("leg") || n.Contains("foot") || n.Contains("thigh")) continue;
                 int score = 0;
                 if (n.Contains("hand")) score += 120;
                 if (n.Contains("wrist")) score += 100;
-                // Laslow's 3DS rig names the end hand bone r_arm4 / l_arm4. Its child is a
-                // weapon-grip node (buki_r_1), so check for further ARM bones, not any child.
+                // 3DS rigs name the end hand bone r_arm4 / l_arm4.
                 bool isArmChain = n.StartsWith("rarm") || n.StartsWith("larm");
                 bool hasFurtherArm = false;
-                foreach (Transform child in all[i])
+                foreach (Transform child in t)
                 {
                     string cn = Norm(child.name);
                     if (cn.StartsWith("rarm") || cn.StartsWith("larm")) { hasFurtherArm = true; break; }
@@ -440,21 +343,19 @@ namespace FirstGame.Player
                 if (terminalArm) score += 140;
                 if (isArmChain && n.Length > 4 && char.IsDigit(n[4])) score += (n[4] - '0') * 5;
                 if (n.Contains("finger") || n.Contains("thumb")) score -= 40;
-                if (n.Contains("arm") && !terminalArm) score -= 20; // prefer actual hand over forearm
-                if (score > bestScore) { bestScore = score; best = all[i]; }
+                if (n.Contains("arm") && !terminalArm) score -= 20;
+                if (score > bestScore) { bestScore = score; best = t; }
             }
             return bestScore >= 60 ? best : null;
         }
 
-        /// <summary>Public helper for editor tools: finds the most likely right-hand/wrist bone.</summary>
+        /// <summary>Public helper for editor tools.</summary>
         public static Transform FindRightHandBone(Transform root)
         {
             if (root == null) return null;
             Transform[] all = root.GetComponentsInChildren<Transform>(true);
             Transform hand = FindHand(all, false);
-            if (hand != null) return hand;
-            // Fallback to lower/right arm bone.
-            return FindArm(all, false, false);
+            return hand != null ? hand : FindArm(all, false, false);
         }
     }
 }
